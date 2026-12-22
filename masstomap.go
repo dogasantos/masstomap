@@ -1,368 +1,208 @@
+// Command masstomap feeds masscan results to nmap for service detection and
+// merges everything into a single nmap report.
 package main
 
 import (
-	"bufio"
-	"encoding/xml"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
-	"sort"
+	"os/signal"
+	"path/filepath"
+	"regexp"
 	"strings"
-	"sync"
-
-	"github.com/Ullaakut/nmap/v2"
+	"syscall"
+	"time"
 )
 
-type Host struct {
-	StartTime int64  `xml:"starttime,attr"`
-	XML       string `xml:",innerxml"`
-}
+const (
+	version        = "1.0.0"
+	defaultScripts = "http-title,http-server-header,http-open-proxy,http-methods,http-headers,ssl-cert"
+)
 
-type Port struct {
-	PortID   string `xml:"portid,attr"`
-	Protocol string `xml:"protocol,attr"`
-	Service  struct {
-		Name    string `xml:"name,attr"`
-		Product string `xml:"product,attr"`
-		Version string `xml:"version,attr"`
-	} `xml:"service"`
-}
-
-type XMLHost struct {
-	Address string `xml:"address>addr,attr"`
-	Ports   []Port `xml:"ports>port"`
-}
-
-var urls []string
-var webprotos = []string{"http", "http-proxy", "https", "https-alt", "ssl"}
-
-// Reset the terminal state after execution
-func resetTerminal() {
-	cmd := exec.Command("stty", "sane")
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	_ = cmd.Run()
-}
-
-// Parse the Masscan report into a map of targets and their ports
-func parseMasscanReport(reportPath string) (map[string][]string, error) {
-	results := make(map[string][]string)
-	file, err := os.Open(reportPath)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "#") || line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "open tcp") || strings.HasPrefix(line, "open udp") {
-			parts := strings.Fields(line)
-			if len(parts) < 4 {
-				continue
-			}
-			port := parts[2]
-			ip := parts[3]
-			results[ip] = append(results[ip], port)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	log.Printf("Parsed %d targets from Masscan report.\n", len(results))
-	return results, nil
-}
-
-// Generate the .new file in IP:PORT1,PORT2 format
-func generateNewFile(targets map[string][]string, newFile string) error {
-	file, err := os.Create(newFile)
-	if err != nil {
-		return fmt.Errorf("failed to create .new file: %v", err)
-	}
-	defer file.Close()
-
-	for ip, ports := range targets {
-		line := fmt.Sprintf("%s:%s\n", ip, strings.Join(ports, ","))
-		if _, err := file.WriteString(line); err != nil {
-			return fmt.Errorf("failed to write to .new file: %v", err)
-		}
-	}
-
-	log.Printf(".new file created: %s\n", newFile)
-	return nil
-}
-func anyWeb(result *nmap.Run) []string {
-	var interesting []string
-	var url string
-
-	for _, host := range result.Hosts {
-		if len(host.Ports) == 0 || len(host.Addresses) == 0 {
-			continue
-		}
-
-		for _, port := range host.Ports {
-			if port.State.State == "open" {
-				for _, proto := range webprotos {
-					if port.Protocol == proto {
-						if port.Protocol == "https" || port.Protocol == "ssl" {
-							if port.ID != 443 {
-								url = fmt.Sprintf("https://%s:%s", host.Addresses[0], port.ID)
-							} else {
-								url = fmt.Sprintf("https://%s", host.Addresses[0])
-							}
-							interesting = append(interesting, url)
-						} else {
-							if port.ID != 80 {
-								url = fmt.Sprintf("http://%s:%s", host.Addresses[0], port.ID)
-							} else {
-								url = fmt.Sprintf("http://%s", host.Addresses[0])
-							}
-							interesting = append(interesting, url)
-						}
-					}
-				}
-			}
-		}
-	}
-	return interesting
-}
-
-// Run Nmap for each target and generate intermediate files
-func runNmap(ip, baseName string, ports []string, minRate int, scripts string, wg *sync.WaitGroup, semaphore chan struct{}) {
-	defer wg.Done()
-
-	portsStr := strings.Join(ports, ",")
-	xmlOutputFile := fmt.Sprintf("%s.%s.ixml", baseName, ip)
-	txtOutputFile := fmt.Sprintf("%s.%s.itxt", baseName, ip)
-	grepOutputFile := fmt.Sprintf("%s.%s.igrep", baseName, ip)
-
-	semaphore <- struct{}{}
-	defer func() { <-semaphore }()
-
-	minRateArg := fmt.Sprintf("--min-rate=%d", minRate)
-	scanner, err := nmap.NewScanner(
-		nmap.WithTargets(ip),
-		nmap.WithPorts(portsStr),
-		nmap.WithServiceInfo(),
-		nmap.WithOpenOnly(),
-		nmap.WithPrivileged(),
-		nmap.WithScripts(scripts),
-		nmap.WithCustomArguments("-oN", txtOutputFile, "-oG", grepOutputFile, "-oX", xmlOutputFile, minRateArg),
-	)
-	if err != nil {
-		log.Printf("Error creating scanner for %s: %v\n", ip, err)
-		return
-	}
-
-	result, warnings, err := scanner.Run()
-	if err != nil {
-		log.Printf("Error running Nmap for %s: %v\n", ip, err)
-		return
-	}
-
-	if warnings != nil {
-		log.Printf("Warnings for %s: %s\n", ip, warnings)
-	}
-
-	xmlData, err := xml.MarshalIndent(result, "", "  ")
-	if err != nil {
-		log.Printf("Failed to marshal XML for %s: %v", ip, err)
-		return
-	}
-
-	found_urls := anyWeb(result)
-	urls = append(urls, found_urls...)
-
-	err = os.WriteFile(xmlOutputFile, xmlData, 0644)
-	if err != nil {
-		log.Printf("Failed to write XML report for %s: %v", ip, err)
-	}
-
-	log.Printf("Nmap scan completed for %s with --min-rate=%d\n", ip, minRate)
-}
-
-// Combine intermediate reports into final reports
-func combineReports(baseName string, targets map[string][]string) error {
-	finalXML := fmt.Sprintf("%s.nmap.xml", baseName)
-	finalTXT := fmt.Sprintf("%s.nmap.txt", baseName)
-	finalGREP := fmt.Sprintf("%s.nmap.grep", baseName)
-
-	// Collect all intermediate files
-	var xmlFiles, txtFiles, grepFiles []string
-	for ip := range targets {
-		xmlFiles = append(xmlFiles, fmt.Sprintf("%s.%s.ixml", baseName, ip))
-		txtFiles = append(txtFiles, fmt.Sprintf("%s.%s.itxt", baseName, ip))
-		grepFiles = append(grepFiles, fmt.Sprintf("%s.%s.igrep", baseName, ip))
-	}
-
-	// Combine XML files
-	if err := combineXMLFiles(xmlFiles, finalXML); err != nil {
-		return fmt.Errorf("failed to combine XML files: %v", err)
-	}
-
-	// Combine TXT files
-	if err := combineTextFiles(txtFiles, finalTXT); err != nil {
-		return fmt.Errorf("failed to combine TXT files: %v", err)
-	}
-
-	// Combine GREP files
-	if err := combineTextFiles(grepFiles, finalGREP); err != nil {
-		return fmt.Errorf("failed to combine GREP files: %v", err)
-	}
-
-	// Remove intermediate files
-	removeIntermediateFiles(xmlFiles, txtFiles, grepFiles)
-
-	return nil
-}
-
-// Remove intermediate files
-func removeIntermediateFiles(xmlFiles, txtFiles, grepFiles []string) {
-	allFiles := append(append(xmlFiles, txtFiles...), grepFiles...)
-	for _, file := range allFiles {
-		if err := os.Remove(file); err != nil {
-			log.Printf("Failed to remove intermediate file %s: %v\n", file, err)
-		} else {
-			log.Printf("Removed intermediate file: %s\n", file)
-		}
-	}
-}
-
-// Combine XML files into a single XML file
-func combineXMLFiles(xmlFiles []string, finalXML string) error {
-	type HostEntry struct {
-		StartTime int64
-		Content   string
-	}
-
-	var hosts []HostEntry
-	for _, file := range xmlFiles {
-		content, err := os.ReadFile(file)
-		if err != nil {
-			log.Printf("Failed to read XML file %s: %v", file, err)
-			continue
-		}
-		var host Host
-		if err := xml.Unmarshal(content, &host); err != nil {
-			log.Printf("Failed to parse XML file %s: %v", file, err)
-			continue
-		}
-		hosts = append(hosts, HostEntry{
-			StartTime: host.StartTime,
-			Content:   host.XML,
-		})
-	}
-
-	// Sort hosts by start time
-	sort.Slice(hosts, func(i, j int) bool {
-		return hosts[i].StartTime < hosts[j].StartTime
-	})
-
-	// Write combined XML
-	outputFile, err := os.Create(finalXML)
-	if err != nil {
-		return fmt.Errorf("failed to create final XML file: %v", err)
-	}
-	defer outputFile.Close()
-
-	outputFile.WriteString("<nmaprun>\n")
-	for _, host := range hosts {
-		outputFile.WriteString(host.Content + "\n")
-	}
-	outputFile.WriteString("</nmaprun>\n")
-
-	log.Printf("Final XML report created: %s\n", finalXML)
-	return nil
-}
-
-// Combine text or grep files into a single file
-func combineTextFiles(files []string, finalFile string) error {
-	outputFile, err := os.Create(finalFile)
-	if err != nil {
-		return fmt.Errorf("failed to create final file: %v", err)
-	}
-	defer outputFile.Close()
-
-	for _, file := range files {
-		content, err := os.ReadFile(file)
-		if err != nil {
-			log.Printf("Failed to read file %s: %v", file, err)
-			continue
-		}
-		outputFile.Write(content)
-		outputFile.WriteString("\n")
-	}
-
-	log.Printf("Final file created: %s\n", finalFile)
-	return nil
+type options struct {
+	report, output string
+	scripts, extra string
+	threads, batch int
+	minRate        int
+	maxPorts       int
+	retries        int
+	hostTimeout    time.Duration
+	convertOnly    bool
+	full, json     bool
+	fresh, verbose bool
+	nmap           string // resolved binary
+	privileged     bool
 }
 
 func main() {
-	masscanFile := flag.String("m", "", "Masscan report file (required)")
-	outputFile := flag.String("o", "", "Base output file name (required)")
-	scriptList := flag.String("sl", "http-title,http-server-header,http-open-proxy,http-methods,http-headers,ssl-cert", "Comma-separated list of Nmap NSE scripts (default: common web scripts)")
-	threads := flag.Int("t", 4, "Number of concurrent Nmap scans")
-	userRate := flag.Int("r", 200, "Custom --min-rate value (default: 200)")
-	dryRun := flag.Bool("n", false, "Generate only the .new file without running Nmap scans")
-
+	log.SetFlags(log.Ltime)
+	var opt options
+	var showVersion bool
+	alias(func(n string) {
+		flag.StringVar(&opt.report, n, "", "masscan `report`, format is auto-detected (\"-\" reads stdin)")
+	}, "m", "masscan")
+	alias(func(n string) { flag.StringVar(&opt.output, n, "scanreport", "base `name` of the output files") }, "o", "nmap-output")
+	alias(func(n string) {
+		flag.StringVar(&opt.scripts, n, defaultScripts, "comma-separated NSE `scripts`, empty disables them")
+	}, "sl", "script-list")
+	alias(func(n string) { flag.IntVar(&opt.threads, n, 8, "nmap processes running at the same time") }, "t", "threads")
+	alias(func(n string) {
+		flag.BoolVar(&opt.convertOnly, n, false, "only write the ip:ports list, without running nmap")
+	}, "n", "noscan")
+	alias(func(n string) { flag.BoolVar(&opt.verbose, n, false, "print every nmap command") }, "v", "verbose")
+	flag.IntVar(&opt.batch, "b", 16, "maximum hosts per nmap process, grouped by identical ports")
+	flag.IntVar(&opt.minRate, "r", 200, "nmap --min-rate, 0 disables it")
+	flag.IntVar(&opt.maxPorts, "max-ports", 0, "skip hosts with more open ports than this, 0 disables it")
+	flag.DurationVar(&opt.hostTimeout, "host-timeout", 0, "give up on a host after this long, 0 disables it")
+	flag.IntVar(&opt.retries, "retries", 1, "extra attempts for a failed nmap run")
+	flag.BoolVar(&opt.full, "full", false, "deeper and slower scan: adds -A --version-all")
+	flag.BoolVar(&opt.json, "json", false, "also write the services as JSON lines")
+	flag.StringVar(&opt.extra, "nmap-args", "", "extra nmap `arguments`, separated by spaces")
+	flag.BoolVar(&opt.fresh, "fresh", false, "ignore results of an interrupted run and scan everything again")
+	flag.BoolVar(&showVersion, "version", false, "print version")
 	flag.Parse()
 
-	if *masscanFile == "" || *outputFile == "" {
-		log.Fatal("Masscan report file (-m) and base output file (-o) are required.")
-	}
-
-	targets, err := parseMasscanReport(*masscanFile)
-	if err != nil {
-		log.Fatalf("Error parsing Masscan report: %v", err)
-	}
-
-	// Generate .new file
-	newFile := fmt.Sprintf("%s.new", *outputFile)
-	if err := generateNewFile(targets, newFile); err != nil {
-		log.Fatalf("Error generating .new file: %v", err)
-	}
-
-	// Exit if dry run is specified
-	if *dryRun {
-		log.Println("Dry run completed. Only .new file was generated.")
+	if showVersion {
+		fmt.Println("masstomap", version)
 		return
 	}
-
-	// Perform Nmap scans
-	var wg sync.WaitGroup
-	semaphore := make(chan struct{}, *threads)
-
-	for ip, ports := range targets {
-		wg.Add(1)
-		go runNmap(ip, *outputFile, ports, *userRate, *scriptList, &wg, semaphore)
+	if err := validate(opt); err != nil {
+		fmt.Fprintln(os.Stderr, "masstomap:", err)
+		fmt.Fprintln(os.Stderr, "Usage: masstomap -m <masscan report> [-o <output base>] [options]")
+		flag.PrintDefaults()
+		os.Exit(2)
 	}
-	wg.Wait()
+	opt.privileged = os.Geteuid() == 0
 
-	// Combine intermediate files into final reports
-	if err := combineReports(*outputFile, targets); err != nil {
-		log.Fatalf("Error combining reports: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, opt); err != nil {
+		fmt.Fprintln(os.Stderr, "masstomap:", err)
+		os.Exit(1)
 	}
-	weboutfile := fmt.Sprintf("%s.web", *outputFile)
-	webf, err := os.Create(weboutfile)
+}
+
+func alias(register func(string), names ...string) {
+	for _, name := range names {
+		register(name)
+	}
+}
+
+// Options masstomap sets by itself, so a second value would break the run.
+var reservedArg = regexp.MustCompile(`^(-o[ANXGSM]|-p([0-9TUS-]|$)|-iL|-iR|-6|--resume|--append-output)`)
+
+func validate(opt options) error {
+	switch {
+	case opt.report == "":
+		return errors.New("a masscan report (-m) is required")
+	case flag.NArg() > 0:
+		return fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	case opt.output == "":
+		return errors.New("-o cannot be empty")
+	case opt.threads < 1 || opt.batch < 1:
+		return errors.New("-t and -b must be at least 1")
+	case opt.minRate < 0 || opt.maxPorts < 0 || opt.retries < 0 || opt.hostTimeout < 0:
+		return errors.New("-r, -retries, -max-ports and -host-timeout cannot be negative")
+	}
+	for _, arg := range strings.Fields(opt.extra) {
+		if reservedArg.MatchString(arg) {
+			return fmt.Errorf("%s cannot be used in -nmap-args, masstomap controls it", arg)
+		}
+	}
+	return nil
+}
+
+func run(ctx context.Context, opt options) error {
+	hosts, err := readReport(opt.report)
 	if err != nil {
-		resetTerminal()
-		return
+		return fmt.Errorf("reading %s: %w", opt.report, err)
 	}
-	defer webf.Close()
-
-	for _, url := range urls {
-		webf.Write([]byte(url))
-		//outputFile.WriteString("\n")
+	hosts, skipped := limitPorts(hosts, opt.maxPorts)
+	if skipped > 0 {
+		log.Printf("skipped %d hosts with more than %d open ports", skipped, opt.maxPorts)
+	}
+	list := opt.report + ".new"
+	if opt.report == "-" {
+		list = opt.output + ".new"
+	}
+	if err := writeAtomic(list, func(w io.Writer) error { return writeList(w, hosts) }); err != nil {
+		return err
+	}
+	log.Printf("%d hosts loaded, list saved to %s", len(hosts), list)
+	if opt.convertOnly {
+		return nil
 	}
 
-	resetTerminal()
-	log.Println("Scanning and report generation completed.")
+	if opt.nmap, err = exec.LookPath("nmap"); err != nil {
+		return errors.New("nmap not found in PATH")
+	}
+	if !opt.privileged {
+		var dropped int
+		hosts, dropped = dropUDP(hosts)
+		log.Print("not running as root: using a TCP connect scan")
+		if dropped > 0 {
+			log.Printf("warning: UDP ports of %d hosts were ignored, nmap needs root to scan them", dropped)
+		}
+	}
+	if len(hosts) == 0 {
+		log.Print("nothing to scan")
+		return nil
+	}
+
+	parts, err := filepath.Abs(opt.output + ".parts")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(parts, 0o755); err != nil {
+		return err
+	}
+	jobs := plan(hosts, opt, parts)
+	failed := scan(ctx, jobs, opt)
+	if ctx.Err() != nil {
+		return fmt.Errorf("interrupted, partial results are in %s: run the same command to resume", parts)
+	}
+
+	var done []job
+	for _, j := range jobs {
+		if j.complete() {
+			done = append(done, j)
+		}
+	}
+	if len(done) == 0 {
+		return errors.New("every nmap run failed, no report was written")
+	}
+	stats, err := mergeReports(done, opt.output, failed > 0, opt.json)
+	if err != nil {
+		return fmt.Errorf("merging reports: %w (partial results are in %s)", err, parts)
+	}
+	log.Printf("%d hosts and %d open ports in %s.nmap.{xml,txt,grepable} and %s.fprint", stats.hosts, stats.open, opt.output, opt.output)
+	if stats.timedOut > 0 {
+		log.Printf("warning: %d hosts hit -host-timeout and have incomplete results", stats.timedOut)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d nmap runs failed, the report is partial: run the same command to retry only those", failed, len(jobs))
+	}
+	for _, j := range jobs {
+		j.remove()
+	}
+	os.Remove(parts) // fails harmlessly when anything else is in there
+	return nil
+}
+
+// writeAtomic replaces path only after everything was written.
+func writeAtomic(path string, write func(io.Writer) error) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // no-op after the rename
+	if err := errors.Join(write(f), f.Chmod(0o644), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }

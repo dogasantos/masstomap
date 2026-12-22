@@ -194,6 +194,26 @@ func TestInterrupt(t *testing.T) {
 	}
 }
 
+func TestFreshIsLeftOutOfTheResumeHint(t *testing.T) {
+	e := setup(t, threeHosts)
+	t.Setenv("FAKE_NMAP_FAIL", "192.0.2.3")
+	e.opt.fresh = true
+	err := run(context.Background(), e.opt)
+	if err == nil || !strings.Contains(err.Error(), "without -fresh") {
+		t.Fatalf("error = %v", err)
+	}
+	// Following the hint runs only the failed job.
+	t.Setenv("FAKE_NMAP_FAIL", "")
+	before := e.callCount(t)
+	e.opt.fresh = false
+	if err := run(context.Background(), e.opt); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.callCount(t) - before; n != 1 {
+		t.Errorf("resuming ran nmap %d times, want 1", n)
+	}
+}
+
 func TestPlan(t *testing.T) {
 	ip := netip.MustParseAddr
 	hosts := []host{

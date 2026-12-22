@@ -210,6 +210,9 @@ Each nmap run uses `-n -Pn -sV --open`, with `-sS` or `-sT` for TCP and `-sU` fo
 
 Partial results live in `<output>.parts/` while the scan runs. Press `Ctrl+C` to stop, then run the same command to continue from where it was. nmap runs that were in progress start over.
 
+> [!IMPORTANT]
+> Leave `-fresh` out when resuming. It discards the partial results and scans everything again.
+
 Changing the report or any scan option starts new runs for the affected hosts. The directory is removed after a complete scan, unless it holds results from other options.
 
 ## Development

@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	version        = "1.0.0"
+	version        = "1.0.1"
 	defaultScripts = "http-title,http-server-header,http-open-proxy,http-methods,http-headers,ssl-cert"
 )
 
@@ -164,7 +164,7 @@ func run(ctx context.Context, opt options) error {
 	jobs := plan(hosts, opt, parts)
 	failed := scan(ctx, jobs, opt)
 	if ctx.Err() != nil {
-		return fmt.Errorf("interrupted, partial results are in %s: run the same command to resume", parts)
+		return fmt.Errorf("interrupted, partial results are in %s: %s to resume", parts, rerunHint(opt))
 	}
 
 	var done []job
@@ -185,13 +185,21 @@ func run(ctx context.Context, opt options) error {
 		log.Printf("warning: %d hosts hit -host-timeout and have incomplete results", stats.timedOut)
 	}
 	if failed > 0 {
-		return fmt.Errorf("%d of %d nmap runs failed, the report is partial: run the same command to retry only those", failed, len(jobs))
+		return fmt.Errorf("%d of %d nmap runs failed, the report is partial: %s to retry only those", failed, len(jobs), rerunHint(opt))
 	}
 	for _, j := range jobs {
 		j.remove()
 	}
 	os.Remove(parts) // fails harmlessly when anything else is in there
 	return nil
+}
+
+// rerunHint tells how to continue. Repeating -fresh would discard the results.
+func rerunHint(opt options) string {
+	if opt.fresh {
+		return "run the same command without -fresh"
+	}
+	return "run the same command"
 }
 
 // writeAtomic replaces path only after everything was written.
